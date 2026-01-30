@@ -1,0 +1,52 @@
+# Oracle Forms releases / compiled files
+releases/
+*.fmx
+*.mmx
+*.plx
+*.err
+
+# Ansible-related files
+*.retry
+*.vault_pass
+vault_password_file
+vault_password.txt
+.vault_pass.txt
+
+# Secrets and credentials
+**/.env
+
+# Log files
+*.log
+**/logs/
+logs/
+
+# Jenkins workspace artifacts
+.jenkins/
+jenkins_home/
+
+# Windows-specific files
+Thumbs.db
+ehthumbs.db
+Desktop.ini
+$RECYCLE.BIN/
+*.cab
+*.msi
+*.msm
+*.msp
+*.lnk
+
+# IDE and editor files
+.idea/
+.vscode/
+*.swp
+*.swo
+*~
+.DS_Store
+
+
+# Backup files
+*.bak
+*.backup
+*~
+*.old
+*.orig
