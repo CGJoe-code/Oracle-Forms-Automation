@@ -1,0 +1,100 @@
+---
+- name: Deploy Forms to Dev
+  hosts: forms_server_dev
+  vars:
+    release_id: "{{ release_id | mandatory }}"
+    dev_dir: "E:/susx/Bin-Dev"
+  
+  pre_tasks:
+    - name: Find compiled forms in release directory
+      delegate_to: localhost
+      find:
+        paths: "/opt/ansible/projects/oracle-forms-automation/releases/{{ release_id }}/compiled"
+        patterns: "*.fmx"
+      register: found_forms
+    
+    - name: Display found forms
+      debug:
+        msg: "Found {{ found_forms.files | length }} forms in release directory"
+    
+    - name: Set form_names from found files
+      set_fact:
+        form_names: "{{ found_forms.files | map(attribute='path') | map('basename') | list }}"
+      when: found_forms.files | length > 0
+    
+    - name: Fail if no forms found
+      fail:
+        msg: "No compiled forms (.fmx files) found in release directory /opt/ansible/projects/oracle-forms-automation/releases/{{ release_id }}/compiled"
+      when: found_forms.files | length == 0
+    
+    - name: Display forms to be deployed
+      debug:
+        msg: "Forms to be deployed: {{ form_names }}"
+    
+    - name: Backup Dev environment before deployment
+      include_role:
+        name: backup_management
+        tasks_from: backup_dev
+      vars:
+        forms_to_deploy: "{{ form_names }}"
+        target_env: "dev" # added to fix windows user folder being replicated
+  
+  tasks:
+    - name: Check if local compiled forms directory exists
+      delegate_to: localhost
+      stat:
+        path: "/opt/ansible/projects/oracle-forms-automation/releases/{{ release_id }}/compiled"
+      register: local_dir_stat
+      
+    - name: Fail if local compiled forms directory doesn't exist
+      fail:
+        msg: "Local compiled forms directory /opt/ansible/projects/oracle-forms-automation/releases/{{ release_id }}/compiled does not exist!"
+      when: not local_dir_stat.stat.exists
+    
+    - name: Ensure target directory exists
+      win_file:
+        path: "{{ dev_dir }}"
+        state: directory
+    
+    - name: Deploy forms to Dev environment
+      win_copy:
+        src: "/opt/ansible/projects/oracle-forms-automation/releases/{{ release_id }}/compiled/{{ item }}"
+        dest: "{{ dev_dir }}/{{ item }}"
+      loop: "{{ form_names }}"
+      register: deployment_result
+        
+  post_tasks:
+    - name: Verify deployment
+      win_stat:
+        path: "{{ dev_dir }}/{{ item }}"
+      loop: "{{ form_names }}"
+      register: verification_results
+    
+    - name: Check verification results
+      fail:
+        msg: "File {{ item.item }} not found on target server"
+      when: not item.stat.exists
+      loop: "{{ verification_results.results }}"
+    
+    - name: Create deployment report
+      delegate_to: localhost
+      copy:
+        content: |
+          Deployment Report
+          ================
+          Date: {{ ansible_date_time.iso8601 }}
+          Release ID: {{ release_id }}
+          Target Environment: DEV
+          Forms Deployed:
+          {% for form in form_names %}
+          - {{ form }}
+          {% endfor %}
+        dest: "/opt/ansible/projects/oracle-forms-automation/releases/{{ release_id }}/deployment_report_dev.txt"
+      
+    - name: Deployment summary
+      debug:
+        msg:
+          - "Forms deployment to DEV completed successfully"
+          - "Target directory: {{ dev_dir }}"
+          - "Forms deployed: {{ form_names }}"
+          - "Deployment report saved to: /opt/ansible/projects/oracle-forms-automation/releases/{{ release_id }}/deployment_report_dev.txt"

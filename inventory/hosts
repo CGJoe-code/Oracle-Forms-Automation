@@ -1,0 +1,15 @@
+[windows_compile_server]
+example.host
+[windows_compile_server:vars]
+ansible_connection=winrm
+ansible_winrm_port=5985  # For HTTP (or 5986 for HTTPS)
+ansible_winrm_transport=ntlm  # Or basic, kerberos, etc.
+ansible_winrm_server_cert_validation=ignore
+
+[forms_server_dev]
+example.host
+[forms_server_dev:vars]
+ansible_connection=winrm
+ansible_winrm_port=5985  # For HTTP (or 5986 for HTTPS)
+ansible_winrm_transport=ntlm  # Or basic, kerberos, etc.
+ansible_winrm_server_cert_validation=ignore

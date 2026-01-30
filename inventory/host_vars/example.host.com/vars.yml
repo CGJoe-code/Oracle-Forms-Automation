@@ -1,0 +1,7 @@
+---
+ansible_user: "ad_us\\USER"
+ansible_password: "{{ vault_windows_password }}"
+ansible_connection: winrm
+ansible_winrm_port: 5985  # For HTTP (or 5986 for HTTPS)
+ansible_winrm_transport: ntlm  # Or basic, kerberos, etc.
+ansible_winrm_server_cert_validation: ignore
