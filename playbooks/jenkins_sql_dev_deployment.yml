@@ -1,0 +1,361 @@
+---
+# This playbook performs actual SQL deployments to the target environment.
+- name: SQL Release Process
+  hosts: localhost
+  gather_facts: true
+
+  vars_files:
+    - /opt/ansible/projects/oracle-forms-automation/vars/secrets.yml  # Contains vault_oracle_db_user and vault_oracle_db_password
+
+  vars:
+    # --- Repository Configuration ---
+    # These should be provided by Jenkins:
+    # local_repo_dir: "reponame"  # Path to the cloned repo
+    # git_repo_branch: "feature/test-sql-files" # Branch name
+    # sql_files: [] # List of SQL files to deploy
+    # target_env: "dev" # Target environment
+    ansible_base_dir: "/opt/ansible/projects/oracle-forms-automation"
+    releases_dir: "{{ ansible_base_dir }}/releases"
+    
+    git_repo_dest: "{{ releases_dir }}/{{ local_repo_dir }}"
+
+    # --- Server Configuration ---
+    app_server: "Example" # Oracle Forms Server
+    db_server: "Example" # Dev Database Server
+    
+    # --- Manifest Config ---
+    manifest_dir: "{{ git_repo_dest }}/automation/manifests"
+    ### manifest_dir: "{{ releases_dir }}/{{ local_repo_dir }}/automation/manifests"
+    manifest_file: "{{ manifest_dir }}/{{ target_env }}.manifest"
+    backup_dir: "{{ manifest_dir }}/backups"
+    
+    # --- Oracle Connection Details ---
+    oracle_port: "1521"  # Default Oracle port
+    oracle_service: "{{ db_server }}"
+    oracle_user: "{{ vault_oracle_db_user }}"  # From secrets.yml
+    oracle_password: "{{ vault_oracle_db_password }}"  # From secrets.yml
+    oracle_connect_string: "{{ oracle_user }}/{{ oracle_password }}@{{ db_server }}:{{ oracle_port }}/{{ oracle_service }}"
+    
+    # --- Default Oracle Environment ---
+    default_oracle_home: "E:\\app\\oracle\\Middleware\\12.2.1.4"  # Default Windows path
+    
+    # --- Remote Execution Config ---
+    remote_tmp_dir: "E:\\tmp\\ansible-oracle-deploy"  # Using E: drive
+    
+    # --- Execution Order ---
+    folder_priority:
+      - "tables/"
+      - "indexes/"
+      - "procedures/"
+      - "data_fixes/"
+
+  tasks:
+  # # Debug the sql_files
+  #   - name: Debug input
+  #     debug:
+  #       msg: "Raw sql_files input: {{ sql_files }}"
+
+    # Validate required variables from Jenkins
+    - name: Validate required variables
+      assert:
+        that: "{{ item }} is defined"
+        fail_msg: "Required variable '{{ item }}' not provided by Jenkins"
+      loop:
+        - target_env
+        - git_repo_branch
+        - local_repo_dir
+        - sql_files
+
+    #   # Debug the sql_files
+    # - name: Debug input
+    #   debug:
+    #     msg: "Raw sql_files input: {{ sql_files.split(',') }}"
+
+    # List of files now provided by Jenkins variable called sql_files
+    - name: Debug raw input
+      debug:
+        msg: 
+          - "Raw input type: {{ sql_files | type_debug }}"
+          - "Raw input: {{ sql_files }}"
+
+    # Parse input with custom handling for the specific format we're seeing
+    - name: Parse input with custom handling
+      set_fact:
+        git_diff_output:
+          stdout_lines: "{{ sql_files.strip('[]').split(',') | map('trim') | list }}"
+      when: sql_files is string and '[' in sql_files and ']' in sql_files
+
+    # Handle sequence input (already a list)
+    - name: Handle sequence input
+      set_fact:
+        git_diff_output:
+          stdout_lines: "{{ sql_files }}"
+      when: sql_files is sequence and git_diff_output is not defined
+
+    # Handle other string input (single string)
+    - name: Handle other string input
+      set_fact:
+        git_diff_output:
+          stdout_lines: "{{ [sql_files] }}"
+      when: sql_files is string and not ('[' in sql_files and ']' in sql_files) and git_diff_output is not defined
+
+    - name: Debug parsed output
+      debug:
+        msg: 
+          - "Parsed output type: {{ git_diff_output.stdout_lines | type_debug }}"
+          - "Parsed output: {{ git_diff_output.stdout_lines }}"
+
+    # Ensure manifest and backup directories exist
+    - name: Ensure manifest and backup directories exist
+      file:
+        path: "{{ item }}"
+        state: directory
+        mode: '0755'
+      loop: ["{{ manifest_dir }}", "{{ backup_dir }}"]
+
+    # Read existing manifest if it exists
+    - name: Check if manifest file exists
+      stat:
+        path: "{{ manifest_file }}"
+      register: manifest_stat
+
+    - name: Read existing manifest
+      slurp:
+        src: "{{ manifest_file }}"
+      register: manifest_content
+      when: manifest_stat.stat.exists
+
+    - name: Set applied files list from manifest
+      set_fact:
+        applied_files: "{{ (manifest_content.content | b64decode).splitlines() }}"
+      when: manifest_stat.stat.exists and manifest_content.content | default('') | length > 0
+
+    - name: Set empty applied files list if manifest is empty or doesn't exist
+      set_fact:
+        applied_files: []
+      when: not manifest_stat.stat.exists or manifest_content.content | default('') | length == 0
+
+    - name: Show applied files from manifest
+      debug:
+        msg: "Files already applied according to manifest: {{ applied_files }}"
+
+    - name: Show exact manifest content for debugging
+      debug:
+        msg: "Manifest content: {{ applied_files | to_json }}"
+      when: applied_files | length > 0
+
+    - name: Debug file check
+      debug:
+        msg: "Checking if file '{{ item }}' with branch '{{ git_repo_branch }}' exists in manifest"
+      loop: "{{ git_diff_output.stdout_lines }}"
+      when: git_diff_output.stdout_lines | length > 0
+
+    # # Check for files already in flight - check both file and branch
+    # - name: Check for files already in flight (same branch and filename)
+    #   fail:
+    #     msg: "File {{ item }} is already in flight from branch {{ git_repo_branch }}. Please use a different filename or branch."
+    #   loop: "{{ git_diff_output.stdout_lines }}"
+    #   when: git_repo_branch + '|' + item in applied_files
+      
+    # Filter and Sort Release Delta according to priority
+    - name: Filter and Sort Release Delta
+      set_fact:
+        release_list: []
+      when: git_diff_output.stdout_lines | length == 0
+
+    - name: Initialize sorted files list
+      set_fact:
+        sorted_files: []
+      when: git_diff_output.stdout_lines | length > 0
+
+    # Process each priority folder
+    - name: Add files from priority folders
+      set_fact:
+        sorted_files: "{{ sorted_files + [item[1]] }}"
+      when: git_diff_output.stdout_lines | length > 0 and item[1].startswith(item[0])
+      loop: "{{ folder_priority | product(git_diff_output.stdout_lines) | list }}"
+      loop_control:
+        label: "{{ item[0] }} - {{ item[1] }}"
+
+    # Add remaining files
+    - name: Add remaining files
+      set_fact:
+        sorted_files: "{{ sorted_files + [item] }}"
+      when: >
+        git_diff_output.stdout_lines | length > 0 and
+        item not in sorted_files and
+        not (item.startswith('tables/') or item.startswith('indexes/') or item.startswith('procedures/') or item.startswith('data_fixes/'))
+      loop: "{{ git_diff_output.stdout_lines }}"
+
+    # Set the final release list
+    - name: Set final release list
+      set_fact:
+        release_list: "{{ sorted_files | unique }}"
+      when: git_diff_output.stdout_lines | length > 0
+
+    - name: Display files to be executed in order
+      debug:
+        msg: "Will execute the following SQL files in order: {{ release_list }}"
+    
+    # Get ORACLE_HOME environment variable
+    - name: Get ORACLE_HOME environment variable
+      win_environment:
+        name: ORACLE_HOME
+        level: machine
+      register: oracle_home_result
+      delegate_to: "{{ app_server }}"
+      when: release_list | length > 0
+      
+    - name: Display ORACLE_HOME
+      debug:
+        msg: "ORACLE_HOME: {{ oracle_home_result.value | default('Not set') }}"
+      when: release_list | length > 0
+
+    - name: Set default ORACLE_HOME if not found
+      set_fact:
+        oracle_home: "{{ default_oracle_home }}"
+      when: release_list | length > 0 and (oracle_home_result.value is not defined or oracle_home_result.value == '')
+
+    - name: Use environment variable or default
+      set_fact:
+        oracle_home: "{{ oracle_home_result.value if oracle_home_result.value != '' else default_oracle_home }}"
+      when: release_list | length > 0
+  
+    # Create remote directory for SQL execution
+    - name: Create remote directory for SQL execution
+      win_file:
+        path: "{{ remote_tmp_dir }}"
+        state: directory
+      delegate_to: "{{ app_server }}"
+      when: release_list | length > 0
+
+    # Create directory structure for SQL files on remote server
+    - name: Create directory structure for SQL files on remote server
+      win_file:
+        path: "{{ remote_tmp_dir }}\\{{ item | dirname | regex_replace('/', '\\\\') }}"
+        state: directory
+      delegate_to: "{{ app_server }}"
+      loop: "{{ release_list }}"
+      when: release_list | length > 0 and item | length > 0
+
+    # Copy SQL files to remote server preserving structure
+    - name: Copy SQL files to remote server preserving structure
+      win_copy:
+        src: "{{ git_repo_dest }}/{{ item }}"
+        dest: "{{ remote_tmp_dir }}\\{{ item | regex_replace('/', '\\\\') }}"
+      delegate_to: "{{ app_server }}"
+      loop: "{{ release_list }}"
+      when: release_list | length > 0 and item | length > 0
+
+    # Create SQL wrapper scripts on remote server
+    - name: Create SQL wrapper script for each file on remote server
+      win_copy:
+        dest: "{{ remote_tmp_dir }}\\{{ item | regex_replace('/', '\\\\') }}.wrapper.sql"
+        content: |
+          WHENEVER OSERROR EXIT 9
+          WHENEVER SQLERROR EXIT SQL.SQLCODE
+          PROMPT Executing script: {{ item }}
+          @{{ remote_tmp_dir | regex_replace('/', '\\\\') }}\\{{ item | regex_replace('/', '\\\\') }}
+          EXIT;
+      delegate_to: "{{ app_server }}"
+      loop: "{{ release_list }}"
+      when: release_list | length > 0 and item | length > 0
+
+    # Create a temporary SQL login script for each file 
+    - name: Create temporary SQL login script for each file
+      win_copy:
+        dest: "{{ remote_tmp_dir }}\\{{ item | regex_replace('/', '\\\\') }}.login.sql"
+        content: |
+          CONNECT {{ oracle_user }}/{{ oracle_password }}@{{ db_server }}:{{ oracle_port }}/{{ oracle_service }}
+          SET ECHO OFF
+          SET FEEDBACK OFF
+          SET HEADING OFF
+          SET VERIFY OFF
+          WHENEVER OSERROR EXIT 9
+          WHENEVER SQLERROR EXIT SQL.SQLCODE
+          PROMPT Executing script: {{ item }}
+          @{{ remote_tmp_dir | regex_replace('/', '\\\\') }}\\{{ item | regex_replace('/', '\\\\') }}
+          EXIT;
+      delegate_to: "{{ app_server }}"
+      loop: "{{ release_list }}"
+      when: release_list | length > 0 and item | length > 0
+      no_log: true  # Hide password in output
+
+    # Execute SQL files using the login script
+    - name: Execute SQL files on Oracle server
+      win_shell: |
+        $env:PATH = "{{ oracle_home }}\bin;$env:PATH"
+        $env:TNS_ADMIN = "{{ oracle_home }}\network\admin"
+        
+        $output = sqlplus -S /NOLOG @{{ remote_tmp_dir | regex_replace('/', '\\\\') }}\\{{ item | regex_replace('/', '\\\\') }}.login.sql
+        Write-Output $output
+        
+        # Check for errors
+        if ($output -match "ORA-[0-9]{5}" -or $output -match "SP2-[0-9]{4}" -or $output -match "TNS-[0-9]{4}" -or $output -match "invalid username/password") {
+            exit 1
+        }
+      delegate_to: "{{ app_server }}"
+      register: sql_execution_results
+      loop: "{{ release_list }}"
+      when: release_list | length > 0 and item | length > 0
+
+    # Clean up temporary login scripts
+    - name: Remove temporary SQL login scripts
+      win_file:
+        path: "{{ remote_tmp_dir }}\\{{ item | regex_replace('/', '\\\\') }}.login.sql"
+        state: absent
+      delegate_to: "{{ app_server }}"
+      loop: "{{ release_list }}"
+      when: release_list | length > 0 and item | length > 0
+
+    - name: Display SQL execution results
+      debug:
+        msg: "Execution result for {{ item.item }}: {{ item.stdout }}"
+      loop: "{{ sql_execution_results.results }}"
+      when: release_list | length > 0 and sql_execution_results.results is defined
+
+    # Check for SQL execution errors
+    - name: Check for SQL execution errors
+      fail:
+        msg: "SQL execution failed for {{ item.item }}: {{ item.stdout }}"
+      when: release_list | length > 0 and item.rc is defined and item.rc != 0
+      loop: "{{ sql_execution_results.results }}"
+      loop_control:
+        label: "{{ item.item }}"
+
+    # Backup manifest file before updating it (on Ansible host)
+    - name: Backup manifest file before updating
+      copy:
+        src: "{{ manifest_file }}"
+        dest: "{{ backup_dir }}/{{ target_env }}.manifest.{{ ansible_date_time.iso8601 | regex_replace(':', '-') }}"
+      when: release_list | length > 0 and manifest_stat.stat.exists
+
+    # Update manifest file ## adds branch & filename to manifest
+    # Format: {env}.manifest.{ISO8601-timestamp}
+    - name: Update manifest file with executed SQL files
+      lineinfile:
+        path: "{{ manifest_file }}"
+        line: "{{ git_repo_branch }}|{{ item }}"
+        create: yes
+      loop: "{{ release_list }}"
+      when: release_list | length > 0 and item | length > 0
+
+    # Cleanup remote files
+    - name: Clean up remote files
+      win_file:
+        path: "{{ remote_tmp_dir }}"
+        state: absent
+      delegate_to: "{{ app_server }}"
+      when: release_list | length > 0
+
+    - name: Release Summary
+      debug:
+        msg: |
+          Release complete.
+          - Files found in diff: {{ git_diff_output.stdout_lines | length }}
+          - Files applied: {{ release_list | length }}
+          - Target environment: {{ target_env }}
+          - Application server: {{ app_server }}
+          - Database server: {{ db_server }}:{{ oracle_port }}/{{ oracle_service }}
+          - ORACLE_HOME: {{ oracle_home | default('Not set') }}
+          - Manifest backup: {{ manifest_backup.dest | default('No backup created') if manifest_backup is defined else 'No backup created' }}

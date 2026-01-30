@@ -1,0 +1,41 @@
+---
+# download_fmx_file.yml - Downloads a specific FMX file from Windows server
+
+- name: Download FMX file from Windows compile server
+  hosts: windows_compile_server
+  gather_facts: no
+  
+  vars:
+    remote_file_path: "D:\\release PoC\\SSTU0107.fmx"  # Specific file path
+    local_download_path: "/opt/ansible/projects/oracle-forms-automation"
+    
+  tasks:
+    - name: Ensure local download directory exists
+      delegate_to: localhost
+      file:
+        path: "{{ local_download_path }}"
+        state: directory
+        mode: '0755'
+      
+    - name: Check if remote file exists
+      win_stat:
+        path: "{{ remote_file_path }}"
+      register: remote_file_info
+      
+    - name: Fail if file doesn't exist
+      fail:
+        msg: "File {{ remote_file_path }} not found on the server"
+      when: not remote_file_info.stat.exists or not remote_file_info.stat.isreg
+      
+    - name: Download FMX file
+      fetch:
+        src: "{{ remote_file_path }}"
+        dest: "{{ local_download_path }}/"
+        flat: yes  # Save without directory structure
+      
+    - name: Display download information
+      debug:
+        msg: |
+          Download completed:
+          - File downloaded to: {{ local_download_path }}/SSTU0107.fmx
+          - File size: {{ remote_file_info.stat.size | default('unknown') }} bytes

@@ -1,0 +1,13 @@
+---
+- name: Test Windows Connection
+  hosts: windows_compile_server
+  gather_facts: no
+
+  tasks:
+    - name: Get Windows hostname
+      win_shell: hostname
+      register: hostname_result
+
+    - name: Display hostname
+      debug:
+        msg: "Successfully connected to: {{ hostname_result.stdout_lines[0] }}"

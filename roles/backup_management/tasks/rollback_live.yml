@@ -1,0 +1,61 @@
+---
+# rollback of the entire Live environment
+
+- name: Validate backup timestamp
+  assert:
+    that: backup_timestamp is defined
+    fail_msg: "backup_timestamp parameter is required for rollback"
+
+- name: Check if backup exists
+  win_stat:
+    path: "{{ backup_root }}\\{{ target_env }}\\{{ backup_timestamp }}"
+  register: backup_folder
+
+- name: Fail if backup doesn't exist
+  fail:
+    msg: "Backup {{ backup_timestamp }} not found for {{ target_env }} environment"
+  when: not backup_folder.stat.exists
+
+- name: Create timestamp for safety backup before rollback
+  set_fact:
+    safety_timestamp: "pre_rollback_{{ lookup('pipe', 'date +%Y%m%d_%H%M%S') }}"
+  run_once: true
+
+- name: Create safety backup directory
+  win_file:
+    path: "{{ backup_root }}\\{{ target_env }}\\{{ safety_timestamp }}"
+    state: directory
+  register: safety_dir
+
+- name: Create safety backup before rollback
+  win_copy:
+    src: "{{ environment_paths[target_env] }}/"
+    dest: "{{ safety_dir.path }}"
+    remote_src: yes
+
+# Additional confirmation for live environment
+- name: Confirm live environment rollback
+  pause:
+    prompt: "WARNING: You are about to roll back the LIVE environment. This is a critical operation. Press Enter to continue or Ctrl+C to abort"
+  when: target_env == 'live' and not ansible_check_mode
+  run_once: true
+  delegate_to: localhost
+
+- name: Rollback environment from backup
+  win_copy:
+    src: "{{ backup_root }}\\{{ target_env }}\\{{ backup_timestamp }}/"
+    dest: "{{ environment_paths[target_env] }}"
+    remote_src: yes
+
+- name: Record rollback action
+  win_copy:
+    content: |
+      Rollback Information:
+      --------------------
+      Environment: {{ target_env | upper }}
+      Rolled back to: {{ backup_timestamp }}
+      Performed at: {{ ansible_date_time.iso8601 }}
+      Safety backup: {{ safety_timestamp }}
+      User: {{ ansible_user }}
+      Server: {{ inventory_hostname }}
+    dest: "{{ environment_paths[target_env] }}\\ROLLBACK_INFO.txt"

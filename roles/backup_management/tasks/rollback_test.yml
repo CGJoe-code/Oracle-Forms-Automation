@@ -1,0 +1,189 @@
+# Role task file: rollback_dev.yml - Optimized for manifest-based rollbacks with PowerShell parsing
+- name: Set environment variables for Test
+  set_fact:
+    target_env: "test"
+    environment_paths:
+      dev: "E:\\example\\Bin-Dev"
+      test: "E:\\example\\Bin"
+      live: "E:\\example\\Bin"
+    backup_root: "E:\\example\\Backups"
+
+- name: Validate backup timestamp
+  assert:
+    that: backup_timestamp is defined
+    fail_msg: "backup_timestamp parameter is required for rollback"
+
+- name: Display rollback information
+  debug:
+    msg:
+      - "Environment: {{ target_env }}"
+      - "Backup timestamp to restore: {{ backup_timestamp }}"
+      - "Source backup path: {{ backup_root }}\\{{ target_env }}\\{{ backup_timestamp }}"
+      - "Target environment path: {{ environment_paths[target_env] }}"
+
+- name: Check if backup exists
+  win_stat:
+    path: "{{ backup_root }}\\{{ target_env }}\\{{ backup_timestamp }}"
+  register: backup_folder
+
+- name: Fail if backup doesn't exist
+  fail:
+    msg: "Backup {{ backup_timestamp }} not found for {{ target_env }} environment"
+  when: not backup_folder.stat.exists
+
+# Check if deployment manifest exists in the backup
+- name: Check for deployment manifest
+  win_stat:
+    path: "{{ backup_root }}\\{{ target_env }}\\{{ backup_timestamp }}\\deployment_manifest.txt"
+  register: manifest_file
+
+- name: Fail if manifest doesn't exist
+  fail:
+    msg: "Deployment manifest not found in backup {{ backup_timestamp }}"
+  when: not manifest_file.stat.exists
+
+# Read the deployment manifest
+- name: Read deployment manifest
+  win_shell: type "{{ backup_root }}\\{{ target_env }}\\{{ backup_timestamp }}\\deployment_manifest.txt"
+  register: manifest_content
+  changed_when: false
+
+- name: Display manifest content
+  debug:
+    msg: "{{ manifest_content.stdout_lines }}"
+
+# Parse manifest with PowerShell
+- name: Parse manifest with PowerShell
+  win_shell: |
+    $manifestPath = "{{ backup_root }}\{{ target_env }}\{{ backup_timestamp }}\deployment_manifest.txt"
+    $content = Get-Content $manifestPath -Raw
+    
+    # Initialize arrays
+    $backedUpFiles = @()
+    $newForms = @()
+    
+    # Extract backed up files section
+    if ($content -match "Backed Up Files \(Existing Forms\):\r?\n((?:.+\r?\n)+?)(?:\r?\n)?New Forms") {
+        $backedUpSection = $matches[1]
+        # Check if it contains "None"
+        if ($backedUpSection -notmatch "None") {
+            $backedUpFiles = $backedUpSection -split "\r?\n" | 
+                Where-Object { $_ -match "^- (.+\.fmx)" } | 
+                ForEach-Object { $matches[1] }
+        }
+    }
+    
+    # Extract new forms section
+    if ($content -match "New Forms \(To be deleted on rollback\):\r?\n((?:.+\r?\n)+?)(?:\r?\n)?Deployment Information") {
+        $newFormsSection = $matches[1]
+        # Check if it contains "None"
+        if ($newFormsSection -notmatch "None") {
+            $newForms = $newFormsSection -split "\r?\n" | 
+                Where-Object { $_ -match "^- (.+\.fmx)" } | 
+                ForEach-Object { $matches[1] }
+        }
+    }
+    
+    # Output results in a format Ansible can parse
+    Write-Output "---BACKED_UP_FILES_START---"
+    if ($backedUpFiles.Count -gt 0) {
+        $backedUpFiles | ForEach-Object { Write-Output $_ }
+    }
+    Write-Output "---BACKED_UP_FILES_END---"
+    
+    Write-Output "---NEW_FORMS_START---"
+    if ($newForms.Count -gt 0) {
+        $newForms | ForEach-Object { Write-Output $_ }
+    }
+    Write-Output "---NEW_FORMS_END---"
+  register: parsed_manifest
+
+# Debug raw PowerShell output
+- name: Debug raw PowerShell output
+  debug:
+    var: parsed_manifest.stdout_lines
+
+# Simple string manipulation approach instead of complex regex
+- name: Extract backed up files using simpler method
+  set_fact:
+    backed_up_files: []
+    new_forms_to_delete: []
+    capturing_backed_up: false
+    capturing_new_forms: false
+  
+# Process PowerShell output line by line - with marker filtering
+- name: Process PowerShell output line by line
+  set_fact:
+    capturing_backed_up: "{{ true if item == '---BACKED_UP_FILES_START---' else (false if item == '---BACKED_UP_FILES_END---' else capturing_backed_up) }}"
+    capturing_new_forms: "{{ true if item == '---NEW_FORMS_START---' else (false if item == '---NEW_FORMS_END---' else capturing_new_forms) }}"
+    backed_up_files: "{{ backed_up_files + [item] if capturing_backed_up and item != '---BACKED_UP_FILES_START---' and not item.startswith('---') else backed_up_files }}"
+    new_forms_to_delete: "{{ new_forms_to_delete + [item] if capturing_new_forms and item != '---NEW_FORMS_START---' and not item.startswith('---') else new_forms_to_delete }}"
+  loop: "{{ parsed_manifest.stdout_lines }}"
+
+# Debug extracted file names
+- name: Debug extracted file names
+  debug:
+    msg:
+      - "Backed up files: {{ backed_up_files | default([]) }}"
+      - "New forms to delete: {{ new_forms_to_delete | default([]) }}"
+
+# Restore backed up files from backup
+- name: Restore backed up files
+  win_copy:
+    src: "{{ backup_root }}\\{{ target_env }}\\{{ backup_timestamp }}\\{{ item }}"
+    dest: "{{ environment_paths[target_env] }}\\{{ item }}"
+    remote_src: yes
+  loop: "{{ backed_up_files | default([]) }}"
+  when: backed_up_files is defined and backed_up_files | length > 0
+
+# Delete new forms (they didn't exist before deployment)
+- name: Delete new forms
+  win_file:
+    path: "{{ environment_paths[target_env] }}\\{{ item }}"
+    state: absent
+  loop: "{{ new_forms_to_delete | default([]) }}"
+  when: new_forms_to_delete is defined and new_forms_to_delete | length > 0
+
+# Create simple rollback info file
+- name: Create simple rollback info file
+  win_copy:
+    dest: "{{ environment_paths[target_env] }}\\ROLLBACK_INFO.txt"
+    content: |
+      Rollback Summary
+      ================
+      Backup timestamp: {{ backup_timestamp }}
+      Rollback performed on: {{ now(fmt='%Y-%m-%d %H:%M:%S') }}
+      Environment: {{ target_env | upper }}
+      
+      Backed up files restored:
+      {% if backed_up_files and backed_up_files|length > 0 %}
+      {% for file in backed_up_files %}
+      * {{ file }}
+      {% endfor %}
+      {% else %}
+      * None
+      {% endif %}
+      
+      New forms deleted:
+      {% if new_forms_to_delete and new_forms_to_delete|length > 0 %}
+      {% for file in new_forms_to_delete %}
+      * {{ file }}
+      {% endfor %}
+      {% else %}
+      * None
+      {% endif %}
+
+- name: Check if rollback was successful
+  win_stat:
+    path: "{{ environment_paths[target_env] }}\\ROLLBACK_INFO.txt"
+  register: rollback_info_file
+
+- name: Rollback summary
+  debug:
+    msg:
+      - "Rollback to {{ backup_timestamp }} completed"
+      - "Environment: {{ target_env | upper }}"
+      - "Rollback info saved to: {{ environment_paths[target_env] }}\\ROLLBACK_INFO.txt"
+      - "Restored {{ backed_up_files | length | default(0) }} existing forms"
+      - "Deleted {{ new_forms_to_delete | length | default(0) }} new forms"
+  when: rollback_info_file.stat.exists

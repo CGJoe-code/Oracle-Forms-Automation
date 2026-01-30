@@ -1,0 +1,51 @@
+---
+# Default variables for the backup_management role
+# These can be overridden by setting them in the playbook or via command line
+
+# Backup settings
+backup_root: "E:\\example\\Backups"
+backup_retention_days: 30
+max_backups_per_env: 10
+
+# Default operation (can be 'backup' or 'rollback')
+operation: "backup"
+
+# Default timestamp format for backups
+timestamp_format: "%Y%m%d_%H%M%S"
+
+# Environment paths
+environment_paths:
+  dev: "E:\\example\\Bin-Dev"
+  test: "E:\\example\\Bin"
+  live: "E:\\example\\Bin"
+
+# Environment servers
+environment_servers:
+  dev: "example"
+  test: "example"
+  live: "example"
+
+# Valid environments
+valid_environments:
+  - dev
+  - test
+  - live
+
+# Backup file patterns to include (empty means all files)
+backup_include_patterns: []
+
+# Backup file patterns to exclude
+backup_exclude_patterns:
+  - "*.log"
+  - "*.tmp"
+
+# Robocopy options
+robocopy_options: "/R:3 /W:5 /MT:8"
+
+# Default metadata to include in backup info
+include_metadata:
+  release_id: true
+  timestamp: true
+  forms_list: true
+  user: true
+  host: true

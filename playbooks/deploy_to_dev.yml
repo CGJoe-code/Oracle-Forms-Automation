@@ -3,7 +3,7 @@
   hosts: forms_server_dev
   vars:
     release_id: "{{ release_id | mandatory }}"
-    dev_dir: "E:/susx/Bin-Dev"
+    dev_dir: "E:/***/Bin-Dev"
   
   pre_tasks:
     - name: Find compiled forms in release directory

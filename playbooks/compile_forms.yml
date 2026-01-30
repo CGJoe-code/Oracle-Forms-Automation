@@ -1,0 +1,176 @@
+---
+- name: Compile Oracle Forms
+  hosts: windows_compile_server
+  gather_facts: yes
+  
+  vars:
+    release_id: "{{ release_id | default('') }}"
+    #form_names: "{{ form_names | default([]) | list }}"
+    fail_on_error: true
+    
+    # Fixed database connection - same for all environments
+    oracle_db_connect: "D01"
+    
+    # Source directory on Ansible control node
+    local_forms_dir: "/opt/ansible/projects/oracle-forms-automation/releases/{{ release_id }}/forms"
+    #local_forms_dir: "{{ local_forms_dir | default('/opt/ansible/projects/oracle-forms-automation/releases/' + release_id + '/forms') }}"
+    
+    # Directories on Windows server
+    source_dir: "D:\\Jenkins\\workspace\\{{ release_id }}\\forms"
+    target_dir: "D:\\Jenkins\\workspace\\{{ release_id }}\\compiled"
+
+    # Initialize form_names_param as an empty list (will be overridden by Jenkins later)
+    form_names_param: []
+    
+  vars_files:
+    - /opt/ansible/projects/oracle-forms-automation/vars/secrets.yml  # Contains vault_oracle_db_user and vault_oracle_db_password
+  
+  tasks:
+    - name: Check if local forms directory exists
+      delegate_to: localhost
+      stat:
+        path: "{{ local_forms_dir }}"
+      register: local_dir_stat
+      
+    - name: Fail if local forms directory doesn't exist
+      fail:
+        msg: "Local forms directory {{ local_forms_dir }} does not exist!"
+      when: not local_dir_stat.stat.exists
+
+    # Auto-detect forms only if form_names_param is empty
+    - name: Find form files in local directory
+      delegate_to: localhost
+      find:
+        paths: "{{ local_forms_dir }}"
+        patterns: "*.fmb"
+      register: found_forms
+      when: form_names_param | length == 0
+      
+    - name: Extract form names from found files
+      set_fact:
+        detected_form_names: "{{ found_forms.files | map(attribute='path') | map('basename') | map('regex_replace', '\\.fmb$', '') | list }}"
+      when: form_names_param | length == 0 and found_forms is defined
+      
+    # Use either provided form names or auto-detected form names
+    - name: Set final form names list
+      set_fact:
+        final_form_names: "{{ form_names_param if form_names_param | length > 0 else (detected_form_names | default([])) }}"
+      
+    - name: Display forms to compile
+      debug:
+        msg: 
+          - "Forms to compile ({{ 'provided by parameter' if form_names_param | length > 0 else 'auto-detected' }}):"
+          - "{{ final_form_names if final_form_names | length > 0 else 'No specific forms selected - will compile all forms in directory' }}"
+      
+    - name: Create Windows directories
+      win_file:
+        path: "{{ item }}"
+        state: directory
+      loop:
+        - "{{ source_dir }}"
+        - "{{ target_dir }}"
+        - "{{ target_dir }}\\success"
+        - "{{ target_dir }}\\failure"
+
+    - name: Transfer forms to Windows server
+      win_copy:
+        src: "{{ local_forms_dir }}/"
+        dest: "{{ source_dir }}\\"
+      register: forms_transfer
+      
+    - name: List transferred forms
+      debug:
+        msg: "Transferred forms to Windows server: {{ forms_transfer.dest }}"
+        
+    # Place the batch file in the source directory where it will be executed
+    - name: Create forms compilation batch file
+      win_template:
+        src: /opt/ansible/projects/oracle-forms-automation/roles/oracle_forms_compiler/templates/compile_forms.bat.j2
+        dest: "{{ source_dir }}\\compile_forms.bat"
+      vars:
+        form_names: "{{ final_form_names }}"
+        
+    # Display batch file content for debugging
+    - name: Display batch file content for debugging
+      win_shell: type "{{ source_dir }}\\compile_forms.bat"
+      register: batch_content
+      changed_when: false
+      
+    - name: Show batch file content
+      debug:
+        msg: "{{ batch_content.stdout_lines }}"
+
+    # Execute the batch file from the source directory
+    - name: Run forms compilation
+      win_shell: ".\\compile_forms.bat"
+      args:
+        chdir: "{{ source_dir }}"
+      register: compile_result
+      changed_when: true
+
+    - name: Display compilation output
+      debug:
+        msg: "{{ compile_result.stdout_lines }}"
+
+    # Remove the batch file from the source directory
+    - name: Remove temporary batch file
+      win_file:
+        path: "{{ source_dir }}\\compile_forms.bat"
+        state: absent
+
+    - name: Check for compilation errors
+      win_stat:
+        path: "{{ target_dir }}\\Compile_errors.txt"
+      register: compile_errors_file
+
+    - name: Read compilation errors if present
+      win_shell: type "{{ target_dir }}\\Compile_errors.txt"
+      register: compile_errors_content
+      when: compile_errors_file.stat.exists
+      changed_when: false
+
+    - name: Display compilation errors
+      debug:
+        msg: "{{ compile_errors_content.stdout_lines }}"
+      when: compile_errors_file.stat.exists
+
+    - name: Fail if compilation errors exist and fail_on_error is true
+      fail:
+        msg: "Forms compilation failed with errors. Check {{ target_dir }}\\Compile_errors.txt for details."
+      when: compile_errors_file.stat.exists and fail_on_error | default(true)
+      
+    # Always retrieve compiled forms back to Ansible control node
+    - name: Create local output directory
+      delegate_to: localhost
+      file:
+        path: "{{ local_forms_dir }}/../compiled"
+        state: directory
+      
+    # Find only .fmx files in success directory
+    - name: Find compiled .fmx files in success directory
+      win_find:
+        paths: "{{ target_dir }}\\success"
+        patterns: "*.fmx"  # Only .fmx files
+      register: compiled_fmx_files
+
+    # Display what was found for debugging
+    - name: Display found compiled .fmx files
+      debug:
+        msg: "Found {{ compiled_fmx_files.files | length }} compiled .fmx files to fetch"
+        
+    # Fetch each .fmx file individually
+    - name: Fetch each compiled .fmx file
+      fetch:
+        src: "{{ item.path }}"
+        dest: "{{ local_forms_dir }}/../compiled/"
+        flat: yes
+      with_items: "{{ compiled_fmx_files.files }}"
+      loop_control:
+        label: "{{ item.filename }}"
+      when: compiled_fmx_files.files | length > 0
+        
+    - name: Display retrieval information
+      debug:
+        msg: 
+          - "Compiled .fmx forms have been retrieved to: {{ local_forms_dir }}/../compiled/"
+          - "These files are now ready for deployment."

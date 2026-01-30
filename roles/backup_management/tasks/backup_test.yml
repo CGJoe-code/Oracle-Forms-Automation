@@ -1,0 +1,148 @@
+# Selective backup of only the specific forms being deployed
+
+- name: Set default target environment if not provided
+  set_fact:
+    target_env: "test"
+  when: target_env is not defined
+
+- name: Debug variables
+  debug:
+    msg: 
+      - "Environment: {{ target_env | default('NOT DEFINED') }}"
+      - "Environment paths: {{ environment_paths | default('NOT DEFINED') }}"
+      - "Path for this environment: {{ environment_paths[target_env] | default('NOT DEFINED') if target_env is defined else 'Environment not defined' }}"
+      - "Forms to deploy: {{ form_names | default([]) }}"
+
+- name: Create timestamp for backup
+  set_fact:
+    backup_timestamp: "{{ lookup('pipe', 'date +%Y%m%d_%H%M%S') }}"
+  run_once: true
+
+- name: Create backup directory
+  win_file:
+    path: "{{ backup_root }}\\{{ target_env }}\\{{ backup_timestamp }}"
+    state: directory
+  register: backup_dir
+  when: backup_root is defined and target_env is defined
+
+- name: Set backup directory path
+  set_fact:
+    backup_dir_path: "{{ backup_root }}\\{{ target_env }}\\{{ backup_timestamp }}"
+  when: backup_root is defined and target_env is defined
+
+- name: Debug paths before backup
+  debug:
+    msg:
+      - "Source path: {{ environment_paths[target_env] }}"
+      - "Destination path: {{ backup_dir_path }}"
+  when: environment_paths is defined and target_env is defined and backup_dir_path is defined
+
+- name: Check if source directory exists
+  win_stat:
+    path: "{{ environment_paths[target_env] }}"
+  register: source_dir
+  when: environment_paths is defined and target_env is defined
+  
+- name: Fail if source directory doesn't exist
+  fail:
+    msg: "Source directory {{ environment_paths[target_env] }} does not exist"
+  when: not source_dir.stat.exists
+
+# Clean form names to remove any extensions
+- name: Clean form names to remove any extensions
+  set_fact:
+    clean_form_names: "{{ form_names | map('regex_replace', '\\.(fmx|fmb)$', '') | list }}"
+  when: form_names is defined and form_names | length > 0
+
+- name: Debug clean form names
+  debug:
+    msg: "Clean form names: {{ clean_form_names | default([]) }}"
+  when: clean_form_names is defined
+
+# Check each form file to see if it exists in the target environment
+- name: Check if each form exists in target environment
+  win_stat:
+    path: "{{ environment_paths[target_env] }}\\{{ item }}.fmx"
+  register: form_exists_check
+  loop: "{{ clean_form_names | default([]) }}"
+  when: clean_form_names is defined and clean_form_names | length > 0
+
+- name: Debug form existence check results
+  debug:
+    msg: "Form existence check results: {{ form_exists_check.results | map(attribute='item') | list }} with {{ form_exists_check.results | selectattr('stat.exists', 'equalto', true) | list | length }} existing and {{ form_exists_check.results | selectattr('stat.exists', 'equalto', false) | list | length }} new"
+  when: form_exists_check is defined and form_exists_check.results is defined
+
+# Create a list of existing forms and new forms
+- name: Categorize forms as existing or new
+  set_fact:
+    existing_forms: "{{ form_exists_check.results | selectattr('stat.exists', 'equalto', true) | map(attribute='item') | list }}"
+    new_forms: "{{ form_exists_check.results | selectattr('stat.exists', 'equalto', false) | map(attribute='item') | list }}"
+  when: form_exists_check is defined and form_exists_check.results is defined
+
+- name: Display form categorization
+  debug:
+    msg:
+      - "Existing forms to back up: {{ existing_forms | default([]) }}"
+      - "New forms (no backup needed): {{ new_forms | default([]) }}"
+
+# Back up each existing form file individually
+- name: Back up existing form files
+  win_copy:
+    src: "{{ environment_paths[target_env] }}\\{{ item }}.fmx"
+    dest: "{{ backup_dir_path }}\\{{ item }}.fmx"
+    remote_src: yes
+  loop: "{{ existing_forms | default([]) }}"
+  when: existing_forms is defined and existing_forms | length > 0
+
+# Create a manifest file that includes both backed up files and new forms
+- name: Create backup and deployment manifest file
+  win_copy:
+    content: |
+      Backup and Deployment Manifest:
+      -------------------------------
+      Environment: {{ target_env | upper }}
+      Path: {{ environment_paths[target_env] }}
+      Timestamp: {{ backup_timestamp }}
+      User: {{ ansible_user | default('ansible') }}
+      Server: {{ inventory_hostname }}
+      Date: {{ lookup('pipe', 'date +%Y-%m-%d_%H:%M:%S') }}
+      
+      Backed Up Files (Existing Forms):
+      {% for form in existing_forms | default([]) %}
+      - {{ form }}.fmx
+      {% endfor %}
+      {% if existing_forms | default([]) | length == 0 %}
+      - None (No existing forms to back up)
+      {% endif %}
+      
+      New Forms (To be deleted on rollback):
+      {% for form in new_forms | default([]) %}
+      - {{ form }}.fmx
+      {% endfor %}
+      {% if new_forms | default([]) | length == 0 %}
+      - None (No new forms in this deployment)
+      {% endif %}
+      
+      Deployment Information:
+      ----------------------
+      Total files backed up: {{ existing_forms | default([]) | length }}
+      Total new files: {{ new_forms | default([]) | length }}
+    dest: "{{ backup_dir_path }}\\deployment_manifest.txt"
+  when: backup_dir_path is defined and target_env is defined
+
+# Clean up old backups
+- name: Clean up old backups
+  win_find:
+    paths: "{{ backup_root }}\\{{ target_env }}"
+    file_type: directory
+    age: "{{ backup_retention_days | default(30) }}d"
+    age_stamp: ctime
+  register: old_backups
+  when: backup_root is defined and target_env is defined
+
+- name: Remove old backups
+  win_file:
+    path: "{{ item.path }}"
+    state: absent
+  loop: "{{ old_backups.files }}"
+  when: old_backups is defined and old_backups.matched > max_backups_per_env | default(10)

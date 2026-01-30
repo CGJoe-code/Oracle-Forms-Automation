@@ -1,0 +1,37 @@
+---
+# Main entry point for the backup_management role
+# This file imports or includes other task files based on the operation needed
+
+- name: Include backup tasks based on environment
+  include_tasks: "backup_{{ target_env }}.yml"
+  when: operation == "backup" and target_env is defined
+  
+- name: Include rollback tasks based on environment
+  include_tasks: "rollback_{{ target_env }}.yml"
+  when: operation == "rollback" and target_env is defined
+
+# Default task if no specific operation is specified
+- name: Display backup management information
+  debug:
+    msg: |
+      Backup Management Role
+      ----------------------
+      Available operations:
+      - backup (requires target_env variable)
+      - rollback (requires target_env and backup_timestamp variables)
+      
+      Available environments:
+      - dev
+      - test
+      - live
+      
+      Environment Paths:
+      - dev: {{ environment_paths.dev }}
+      - test: {{ environment_paths.test }}
+      - live: {{ environment_paths.live }}
+      
+      Environment Servers:
+      - dev: {{ environment_servers.dev }}
+      - test: {{ environment_servers.test }}
+      - live: {{ environment_servers.live }}
+  when: operation is not defined or target_env is not defined

@@ -1,0 +1,94 @@
+---
+# backup of the entire live environment folder
+
+- name: Set default target environment if not provided
+  set_fact:
+    target_env: "live"
+  when: target_env is not defined
+
+- name: Debug variables
+  debug:
+    msg: 
+      - "Environment: {{ target_env | default('NOT DEFINED') }}"
+      - "Environment paths: {{ environment_paths | default('NOT DEFINED') }}"
+      - "Path for this environment: {{ environment_paths[target_env] | default('NOT DEFINED') if target_env is defined else 'Environment not defined' }}"
+
+- name: Create timestamp for backup
+  set_fact:
+    backup_timestamp: "{{ lookup('pipe', 'date +%Y%m%d_%H%M%S') }}"
+  run_once: true
+
+- name: Create backup directory
+  win_file:
+    path: "{{ backup_root }}\\{{ target_env }}\\{{ backup_timestamp }}"
+    state: directory
+  register: backup_dir
+  when: backup_root is defined and target_env is defined
+
+- name: Set backup directory path
+  set_fact:
+    backup_dir_path: "{{ backup_root }}\\{{ target_env }}\\{{ backup_timestamp }}"
+  when: backup_root is defined and target_env is defined
+
+- name: Debug paths before backup
+  debug:
+    msg:
+      - "Source path: {{ environment_paths[target_env] }}"
+      - "Destination path: {{ backup_dir_path }}"
+  when: environment_paths is defined and target_env is defined and backup_dir_path is defined
+
+- name: Check if source directory exists
+  win_stat:
+    path: "{{ environment_paths[target_env] }}"
+  register: source_dir
+  when: environment_paths is defined and target_env is defined
+  
+- name: Fail if source directory doesn't exist
+  fail:
+    msg: "Source directory {{ environment_paths[target_env] }} does not exist"
+  when: not source_dir.stat.exists
+
+- name: Backup entire environment folder using robocopy
+  win_shell: |
+    robocopy "{{ environment_paths[target_env] }}" "{{ backup_dir_path }}" /E /COPY:DAT {{ robocopy_options | default('/R:3 /W:5 /MT:8') }}
+  args:
+    executable: cmd
+  register: robocopy_result
+  # Robocopy returns non-zero exit codes for successful operations with warnings
+  failed_when: robocopy_result.rc > 7
+  when: source_dir.stat.exists and backup_dir_path is defined
+
+- name: Show robocopy output
+  debug:
+    var: robocopy_result.stdout_lines
+  when: robocopy_result is defined
+
+- name: Create backup metadata file
+  win_copy:
+    content: |
+      Backup Information:
+      -------------------
+      Environment: {{ target_env | upper }}
+      Path: {{ environment_paths[target_env] }}
+      Timestamp: {{ backup_timestamp }}
+      User: {{ ansible_user | default('ansible') }}
+      Server: {{ inventory_hostname }}
+      Date: {{ backup_timestamp | regex_replace('_', ' ') }}
+    dest: "{{ backup_dir_path }}\\backup_info.txt"
+  when: backup_dir_path is defined and target_env is defined
+
+- name: Clean up old backups
+  win_find:
+    paths: "{{ backup_root }}\\{{ target_env }}"
+    file_type: directory
+    age: "{{ backup_retention_days | default(30) }}d"
+    age_stamp: ctime
+  register: old_backups
+  when: backup_root is defined and target_env is defined
+
+- name: Remove old backups
+  win_file:
+    path: "{{ item.path }}"
+    state: absent
+  loop: "{{ old_backups.files }}"
+  when: old_backups is defined and old_backups.matched > max_backups_per_env | default(10)

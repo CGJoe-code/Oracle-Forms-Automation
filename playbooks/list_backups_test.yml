@@ -1,0 +1,17 @@
+---
+- name: List Available Backups
+  hosts: forms_server_test
+  vars:
+    target_env: "test"
+    backup_root: "E:/***/Backups"
+  
+  tasks:
+    - name: Find available backups
+      win_find:
+        paths: "{{ backup_root }}\\{{ target_env }}"
+        file_type: directory
+      register: available_backups
+    
+    - name: Display available backups
+      debug:
+        msg: "Available backups for {{ target_env }} environment: {{ available_backups.files | map(attribute='path') | map('basename') | list }}"
